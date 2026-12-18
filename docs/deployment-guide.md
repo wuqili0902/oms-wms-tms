@@ -11,6 +11,7 @@
 7. [备份与恢复](#7-备份与恢复)
 8. [监控与告警](#8-监控与告警)
 9. [故障排查](#9-故障排查)
+10. [发布与BUG修复工作流](#10-发布与bug修复工作流)
 
 ---
 
@@ -132,6 +133,8 @@ DATABASE_SYNC_URL=postgresql://postgres:<密码>@postgres:5432/oms_wms_tms
 REDIS_URL=redis://redis:6379/0
 ```
 
+> 另建议设置 `ADMIN_INIT_PASSWORD`(admin 种子账号初始密码;留空则首次启动时在 app 日志里打印一次性随机密码)。`TRUSTED_PROXY_IPS` 默认 `172.28.0.10`——生产 compose 给 nginx 在 `oms-net` 网段上的固定 IP,app 只信任来自它的 `X-Forwarded-For`(按客户端 IP 限流与 extend 签名客户端绑定的前提),改网段时才需要动。
+
 ### 3.2 构建与启动
 
 ```bash
@@ -142,14 +145,16 @@ docker compose -f docker-compose.prod.yml up -d
 
 ### 3.3 服务清单
 
-| 服务 | 端口 | 资源 | 说明 |
+| 服务 | 端口(容器内) | 资源(limit) | 说明 |
 |------|------|------|------|
-| postgres | 5432 | 2 CPU / 2G | PostgreSQL 16 数据库 |
-| redis | 6379 | 1 CPU / 1G | Redis 7 缓存/消息队列 |
-| app | 8000 | 2 CPU / 1G | FastAPI 后端（4 worker） |
-| celery_worker | - | 2 CPU / 1G | Celery 异步任务（4 并发） |
+| postgres | 5432 | 2 CPU / 1G | PostgreSQL 16 数据库(不发布宿主机端口) |
+| redis | 6379 | 1 CPU / 512M | Redis 7 缓存/消息队列(maxmemory 256MB,不发布宿主机端口) |
+| app | 8000 | 2 CPU / 1G | FastAPI 后端(默认 2 worker,`UVICORN_WORKERS` 可调) |
+| celery_worker | - | 2 CPU / 768M | Celery 异步任务(默认 2 并发,`CELERY_CONCURRENCY` 可调) |
 | celery_beat | - | 0.5 CPU / 256M | Celery 定时调度 |
-| nginx | 80/443 | 0.5 CPU / 256M | Nginx 反向代理 |
+| nginx | 80(HTTPS 见 §3.5.4) | 0.5 CPU / 256M | Nginx 反向代理 + 前端静态资源(**唯一**发布宿主机的服务,端口由 `HTTP_PORT` 控制) |
+
+> 上表为 4 GB 共存瘦身默认值(limit 合计约 3.75 GB,实际占用约 2~2.5 GB);大内存服务器放大档位见 §3.5.7。
 
 ### 3.4 常用操作
 
@@ -170,6 +175,319 @@ docker compose -f docker-compose.prod.yml down
 # 停止并清除数据（危险）
 docker compose -f docker-compose.prod.yml down -v
 ```
+
+### 3.5 Ubuntu 云服务器部署(推荐路径)
+
+仓库根目录的 `deploy.sh` 是一键 bash 脚本,覆盖 前置检查 → 生成 `.env` → 构建前端 → 构建镜像 → 数据库迁移 → 启动 → 健康检查 全流程。以下是在一台全新 Ubuntu 22.04/24.04 上的完整步骤。
+
+#### 3.5.1 服务器选型与初始化
+
+| 项目 | 建议 |
+|------|------|
+| 规格 | **建议 4 vCPU / 8 GB**。生产 compose 默认值已按「4 GB 共存服务器」瘦身(uvicorn 2 worker、celery 并发 2、redis 上限 256 MB、容器 limit 合计约 3.75 GB);4 GB 同机共存照 **§3.5.7** 执行(加 swap 是必做项)。8 GB 以上可在 `deploy/.env` 调大 `UVICORN_WORKERS` 等 |
+| 端口 | 云安全组 + UFW 只放行:80(启用 HTTPS 后加 443)。5432/6379 在生产 compose 里**不映射到宿主机**,不要放行。服务器上还跑着别的应用(如费用报销系统)时先做 §3.5.6 的共存检查 |
+| 域名 | 有域名则提前解析到服务器 IP(certbot 签发需要) |
+
+```bash
+# Docker(官方脚本,自带 compose v2 插件)
+curl -fsSL https://get.docker.com | sudo sh
+sudo usermod -aG docker "$USER"    # 重新登录生效
+
+# Node.js 22 —— 服务器上构建前端需要。deploy.sh 检测不到 node 会跳过前端构建,
+# 但 nginx 挂的 frontend/dist 就是空目录 → 访问首页 403,所以务必装。
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+sudo apt-get install -y nodejs
+
+# 防火墙
+sudo ufw allow 80/tcp
+sudo ufw allow 443/tcp
+sudo ufw --force enable
+```
+
+#### 3.5.2 部署
+
+```bash
+sudo mkdir -p /srv && sudo chown "$USER" /srv
+git clone https://github.com/wuqili0902/oms-wms-tms.git /srv/oms-wms-tms
+cd /srv/oms-wms-tms
+
+cp deploy/.env.production.example deploy/.env
+vim deploy/.env
+#   至少填:PG_PASSWORD、CORS_ORIGINS(前端实际域名)
+#   SECRET_KEY 留模板值即可,deploy.sh 会自动生成随机 64 位十六进制
+#   建议填:ADMIN_INIT_PASSWORD(否则首次启动在日志里打印随机管理员密码)
+#   服务器上已有别的应用占着 80 端口时,先设 HTTP_PORT / HTTP_BIND_IP,见 §3.5.6
+
+./deploy.sh
+```
+
+完成后:前端 `http://<服务器IP>/`(改了 `HTTP_PORT` 则带端口,如 `:8080`),健康检查 `http://<服务器IP>:<端口>/api/v1/health`。后续升级用 `./deploy.sh update`(git pull + 重新构建部署)。
+
+> **网段说明**:生产 compose 定义了 `oms-net`(172.28.0.0/24),nginx 固定 IP `172.28.0.10`,app 的 `TRUSTED_PROXY_IPS` 默认信任该地址。若服务器内网/VPN 已占用 172.28.0.0/24,需同时修改 compose 底部 subnet、nginx `ipv4_address`、`.env` 里 `TRUSTED_PROXY_IPS` 三处。
+
+#### 3.5.3 日常运维
+
+```bash
+./deploy.sh status    # 服务状态 + 容器资源占用 + 健康检查
+./deploy.sh logs      # 实时跟踪全部服务日志
+./deploy.sh backup    # pg_dump → backups/oms_wms_tms_<时间戳>.sql.gz(自动清理 30 天前)
+./deploy.sh restore backups/oms_wms_tms_<时间戳>.sql.gz   # 覆盖恢复(pg_restore --clean)
+./deploy.sh update    # 拉新代码并重新部署
+```
+
+本机备份只滚动保留 30 天,建议再加异机/对象存储副本:
+
+```bash
+sudo tee /etc/cron.d/oms-backup >/dev/null <<'EOF'
+0 3 * * * root cd /srv/oms-wms-tms && ./deploy.sh backup >> /var/log/oms-backup.log 2>&1
+0 4 * * * root rsync -a /srv/oms-wms-tms/backups/ user@backup-host:/backup/oms-wms-tms/
+EOF
+```
+
+#### 3.5.4 启用 HTTPS(Let's Encrypt)
+
+生产 compose 默认只监听 80。启用步骤(前提:域名已解析、80 端口可达):
+
+```bash
+# 1. 安装 certbot,准备 webroot 目录
+sudo apt-get install -y certbot
+mkdir -p /srv/oms-wms-tms/deploy/acme-webroot
+
+# 2. 把 webroot 挂进 nginx 容器 —— docker-compose.prod.yml 的 nginx.volumes 追加一行:
+#      - ../deploy/acme-webroot:/usr/share/nginx/html/.well-known/acme-challenge:ro
+docker compose -f docker-compose.prod.yml up -d nginx
+
+# 3. 签发证书(certbot 把校验文件写进 webroot,Let's Encrypt 经 80 端口拉取)
+sudo certbot certonly --webroot \
+  -w /srv/oms-wms-tms/deploy/acme-webroot \
+  -d oms.example.com
+
+# 4. 生成并启用 TLS 配置
+cp docker/nginx/tls.conf.example docker/nginx/tls.conf
+sed -i 's/<domain>/oms.example.com/g' docker/nginx/tls.conf
+#    docker-compose.prod.yml 的 nginx 服务再追加:
+#      ports:     - "443:443"
+#      volumes:   - ../docker/nginx/tls.conf:/etc/nginx/conf.d/tls.conf:ro
+#                 - /etc/letsencrypt:/etc/letsencrypt:ro
+docker compose -f docker-compose.prod.yml up -d nginx
+
+# 5. 自动续期:Ubuntu 的 certbot 包自带 systemd timer,只需加续期后重载 nginx 的钩子
+sudo tee /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh >/dev/null <<'EOF'
+#!/bin/sh
+docker exec "$(docker ps -qf name=nginx)" nginx -s reload
+EOF
+sudo chmod +x /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
+sudo certbot renew --dry-run    # 验证续期链路
+```
+
+> 80 端口的 server 块**保留**——webroot 续期依赖它。确认 HTTPS 稳定后,如想让 80 强制跳 443,在 `default.conf` 的 80 server 块里把各 location 替换为 `return 301 https://$host$request_uri;` 即可(但要保留 `/.well-known/acme-challenge/` 的 location,否则续期会失败)。
+>
+> 若前面还有云负载均衡/CDN(阿里云 SLB、腾讯云 CLB、CloudFlare 等)终结 TLS,可跳过本节,服务器只开 80。
+
+#### 3.5.5 常见坑
+
+| 现象 | 原因 / 处理 |
+|------|------|
+| 首页 403 或目录空白 | `frontend/dist` 不存在——部署时没装 Node,前端构建被跳过。装 Node 22 后 `./deploy.sh update` |
+| 登录几次就 429 | `TRUSTED_PROXY_IPS` 与 nginx 实际 IP 不一致(常见:改了 subnet 没同步三处),所有客户端共享一个限流桶 |
+| 发版后用户看不到新前端 | 旧缓存。index.html 现已 `no-cache`(见 default.conf),新用户不再复现;老用户强刷一次 |
+| 内存高峰被 OOM kill | 4 GB 机器跑默认 limit。调低 `deploy.resources` 或加 2G swap |
+| 数据库迁移失败 | `./deploy.sh logs app` 看 alembic 输出;迁移在容器 entrypoint 里,每次 app 启动都会执行 `alembic upgrade head`(幂等) |
+| 启动报 `bind 0.0.0.0:80 failed: address already in use` | 80 被同服务器其他应用(如费用报销系统的 nginx)占用。在 `deploy/.env` 设 `HTTP_PORT=8080` 等空闲端口后 `./deploy.sh update`,见 §3.5.6 |
+
+#### 3.5.6 与同服务器已有应用共存(如费用报销系统)
+
+服务器上已运行其他业务时,OMS-WMS-TMS 仍按**独立栈**部署:compose 项目名已固定为 `oms-wms-tms`,容器/卷/网络名全部带该前缀;PG、Redis 不发布宿主机端口,即使费用报销系统自己也跑了 PG/Redis(占 5432/6379)也不冲突。需要协调的只有三样:**对外端口、docker 网段、内存**。
+
+**第一步:共存检查(部署前必做)**
+
+```bash
+# 1. 端口占用情况(重点看 80 / 443 / 8080 是否已被占)
+sudo ss -tlnp | grep -E ':(80|443|8080|8000|5432|6379)\b'
+
+# 2. 已有 docker 栈占用的网段(我们的 oms-net 固定用 172.28.0.0/24)
+docker network inspect $(docker network ls -q) 2>/dev/null | grep -oE '"Subnet": "[^"]+"' | sort -u
+
+# 3. 内存余量(本栈瘦身默认 limit 合计约 3.75 GB、实际占用约 2~2.5 GB;4 GB 共存清单见 §3.5.7)
+free -h
+docker stats --no-stream
+```
+
+**第二步:按 80 端口占用情况二选一**
+
+- **方案 A —— 80 空闲**:什么都不用改,按 §3.5.2 直接部署。
+- **方案 B —— 80 已被费用报销系统占用**:
+  - **B1 独立端口(最简单)**:`deploy/.env` 里设 `HTTP_PORT=8080`(任选空闲端口,等号后不加引号),安全组放行 8080,访问 `http://服务器IP:8080`。`./deploy.sh` 的健康检查会自动跟随该端口。
+  - **B2 宿主机 nginx 统一反代(有域名时推荐)**:`deploy/.env` 里设 `HTTP_BIND_IP=127.0.0.1` 和 `HTTP_PORT=8080`(容器只监听回环,不对公网直接暴露),然后在宿主机 nginx 加:
+
+    ```nginx
+    server {
+        listen 80;
+        server_name wms.example.com;
+        location / {
+            proxy_pass http://127.0.0.1:8080;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+            # WebSocket(通知推送 / PDA 实时通道)
+            proxy_http_version 1.1;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection "upgrade";
+            proxy_read_timeout 86400;
+        }
+    }
+    ```
+
+    TLS 改由宿主机 nginx 终结(`certbot --nginx -d wms.example.com` 最省事),§3.5.4 的容器级 443 方案不再需要。注意此链路上 app 看到的直连对端仍是容器 nginx(172.28.0.10),**`TRUSTED_PROXY_IPS` 不用改**,真实客户端 IP 经两层 `X-Forwarded-For` 正确传递。
+
+**资源**:生产 compose 的默认值已按 4 GB 共存服务器瘦身(uvicorn 2 worker、celery 并发 2、redis 上限 256 MB、limit 合计约 3.75 GB、实际占用约 2~2.5 GB)。4 GB 同机共存的完整清单(必加 swap、实际占用验证、再压缩档位、何时该加机器)见 **§3.5.7**。
+
+**网段**:若第一步查出已有 docker 网络占用 172.28.0.0/24,同步修改三处:compose 底部 `subnet`、nginx `ipv4_address`、`deploy/.env` 的 `TRUSTED_PROXY_IPS`(改完 `./deploy.sh update` 生效)。
+
+#### 3.5.7 4 GB 内存共存瘦身清单(与费用报销系统同机)
+
+生产 compose 的默认值已从「8 GB 档」调成「4 GB 共存档」:
+
+| 项目 | 默认值 | 说明 |
+|------|--------|------|
+| uvicorn worker | **2**(`UVICORN_WORKERS`) | Dockerfile 默认 4;每个 worker 都是一份完整应用内存拷贝 |
+| celery 并发 | **2**(`CELERY_CONCURRENCY`) | prefork 模型,每个子进程同样一份拷贝;`--max-tasks-per-child=1000` 定期回收子进程防内存泄漏累积 |
+| redis 上限 | **256 MB**(`REDIS_MAXMEMORY`) | 容器 limit 同步降到 512 M |
+| postgres limit | 1 G | 中小数据量够用;数据量大了按实际监测回调 |
+| app / worker limit | 1 G / 768 M | |
+| beat / nginx limit | 各 256 M | |
+| **合计** | limit ≈ 3.75 G,**实际占用约 2~2.5 G** | limit 是上限不是预留,正常跑不到 |
+
+**第一步(必做):加 swap。** 4 GB 物理内存下,费用报销系统 + 本栈 + OS 在业务高峰几乎没有余量,swap 是防 OOM kill 的最后防线:
+
+```bash
+free -h    # 先看当前余量
+sudo fallocate -l 4G /swapfile && sudo chmod 600 /swapfile
+sudo mkswap /swapfile && sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab    # 重启后仍在
+echo 'vm.swappiness=10' | sudo tee /etc/sysctl.d/99-swappiness.conf >/dev/null && sudo sysctl --system >/dev/null
+```
+
+**第二步:部署后验证实际占用。** 跑几天真实业务,观察:
+
+```bash
+docker stats --no-stream                        # 各容器实际内存(能看到所有栈的容器)
+sudo dmesg -T | grep -iE "oom|killed process"   # 内核有没有杀过进程
+```
+
+判断标准:本栈 + 费用报销系统 + OS 的实际合计持续低于 3.5 G、swap 使用率低于 20% → 稳定,不用再做第三步。
+
+**第三步(仅当仍紧张):再压一档。** `deploy/.env` 里设好后 `./deploy.sh update`:
+
+```env
+UVICORN_WORKERS=1      # 代价:API 并发吞吐减半
+CELERY_CONCURRENCY=1   # 代价:定时任务/异步任务处理变慢
+REDIS_MAXMEMORY=128mb  # 代价:缓存命中率下降,route plan 缓存等更早被逐出
+```
+
+**压无可压的判断**:费用报销系统自己就占 2 G 以上、且 swap 长期使用率超过 50% → 别再挤了,加一台 2 GB 小机器单独跑本栈更划算(部署步骤与 §3.5.2 完全相同,`git clone` 到新机器即可;两台机器各自独立备份)。
+
+**大内存机器回调**:8 GB 以上时在 `deploy/.env` 设 `UVICORN_WORKERS=4`、`CELERY_CONCURRENCY=4`、`REDIS_MAXMEMORY=512mb`,并把 compose 里对应的 `deploy.resources.limits` 调回(postgres 2G、redis 1G、app/worker 1G)。
+
+**传输压缩**:`default.conf` 已在 http 级开启 gzip(comp_level 5,覆盖 JS/CSS/JSON/SVG;woff2/ttf 内部已压缩、不列入),前端最大单文件 756KB 压到约 200KB,2 核机器上 CPU 成本可忽略。更高阶的 `gzip_static`(构建期预压 .gz)在这个流量量级收益很小,不值得为此加构建步骤。仓库 git 历史仅约 3 MB,clone 成本可忽略,不需要 `--depth 1`。
+
+#### 3.5.8 实机评估档案:139.155.19.160(与费用报销系统 feiyong 同机)
+
+> 2026-12-18 经 SSH 只读探测核实。**结论:可以安装**,按本节方案执行。
+
+**服务器画像(实测):**
+
+| 项目 | 实测值 | 对本系统的影响 |
+|------|--------|-----------|
+| 系统 | Ubuntu 24.04.4 LTS / 内核 6.8 | ✓ 满足要求 |
+| CPU | **2 vCPU**(Xeon 8255C) | ⚠ 真正的瓶颈,资源建议见下 |
+| 内存 | 共 3.6 GiB,**可用 ~2.7 GiB**(feiyong 栈实测仅占 ~200 MB) | ✓ 瘦身档(实际 ~1.6–2.1 GB)装得下 |
+| Swap | **已有 1.9 GB**(/swap.img,几乎未用) | ✓ 不必新加;紧张可扩到 4G |
+| 磁盘 | 59 GB,**空闲 48 GB** | ✓ 充裕 |
+| Docker | 29.10.2 + Compose v5.8.1 | ✓ 支持 `name:`/ipam/变量端口语法 |
+| 已有栈 | feiyong 三容器,网段 **172.18.0.0/16**,全部绑 127.0.0.1(8000/3000/5432) | ✓ 与本系统 172.28.0.0/24 零冲突;本系统 DB 也不发布宿主机端口 |
+| 宿主机 nginx | nginx/1.24.0(apt 安装),**80/443 已占用**,服务 xyweimeng.site;**certbot 2.9.0 已配好自动续期 timer** | → 走 B2:本系统 nginx 容器绑 `127.0.0.1:8080`,宿主机 nginx 反代子域名 |
+| Node.js | **未安装** | deploy.sh 服务器构建前端需要 → 先装 Node 22(或本地构建后 scp dist) |
+| ubuntu 用户 | **不在 docker 组**(socket 是 root:docker);**免密 sudo 可用** | 建议 `sudo usermod -aG docker ubuntu` 后重新登录;否则全程 sudo 跑 deploy.sh |
+| UFW | inactive(端口由云安全组控制) | 8080 只绑回环,**安全组无需任何改动** |
+
+**资源建议(2 vCPU 是瓶颈,不是内存):**
+
+- 保持默认瘦身档(uvicorn 2 worker / celery 并发 2 / redis 256 MB)上线,`docker stats` 观察 3~7 天;
+- 预估合计:feiyong(~0.2 GB)+ 本系统(~1.6–2.1 GB)+ OS(~0.7 GB)≈ **2.5–3.0 GB**,落在「可用 2.7 GB + swap 1.9 GB」内;
+- 若 CPU 持续 >80% 或 swap 使用率 >30%:`deploy/.env` 改 `UVICORN_WORKERS=1`、`CELERY_CONCURRENCY=1`、`REDIS_MAXMEMORY=128mb` 后 `./deploy.sh update`。
+
+**为这台机器定制的部署步骤:**
+
+```bash
+# 0.(腾讯云控制台 → DNSPod)给 xyweimeng.site 加 A 记录:wms → 139.155.19.160
+
+# 1.ubuntu 加入 docker 组(之后重新 SSH 一次)
+sudo usermod -aG docker ubuntu
+
+# 2.装 Node 22(服务器构建前端用)
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+sudo apt-get install -y nodejs
+
+# 3.克隆 + 配置(与 feiyong 一样放 /opt 下)
+sudo mkdir -p /opt && sudo chown "$USER" /opt
+git clone https://github.com/wuqili0902/oms-wms-tms.git /opt/oms-wms-tms
+cd /opt/oms-wms-tms
+cp deploy/.env.production.example deploy/.env
+```
+
+`deploy/.env` 本机关键项:
+
+```env
+PG_PASSWORD=<强密码>
+CORS_ORIGINS=["https://wms.xyweimeng.site"]
+ADMIN_INIT_PASSWORD=<admin 初始密码>
+HTTP_BIND_IP=127.0.0.1
+HTTP_PORT=8080
+```
+
+```bash
+# 4.一键部署(自动构建前端/镜像、跑迁移、健康检查)
+./deploy.sh
+
+# 5.宿主机 nginx 加 wms 子域名 vhost(沿用 feiyong 的写法;注意它注释里的教训——不写 [::]:80)
+sudo tee /etc/nginx/sites-available/wms >/dev/null <<'EOF'
+server {
+    # 只写 listen 80:部分云镜像关掉了 IPv6,写 listen [::]:80 会让 nginx 起不来
+    server_name wms.xyweimeng.site;
+    client_max_body_size 10m;   # 与应用容器内 nginx 的上限一致
+
+    access_log /var/log/nginx/wms.access.log;
+    error_log  /var/log/nginx/wms.error.log;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;   # oms-wms-tms 的 nginx 容器(仅回环)
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Upgrade $http_upgrade;       # 通知推送 / PDA WebSocket
+        proxy_set_header Connection "upgrade";
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 300s;
+    }
+}
+EOF
+sudo ln -sf /etc/nginx/sites-available/wms /etc/nginx/sites-enabled/wms
+sudo nginx -t && sudo systemctl reload nginx
+
+# 6.签发证书(certbot 已装好、自动续期 timer 已在跑,直接复用)
+sudo certbot --nginx -d wms.xyweimeng.site
+
+# 7.验证
+curl -s https://wms.xyweimeng.site/api/v1/health     # 期望 {"status":"ok",...}
+# 浏览器打开 https://wms.xyweimeng.site → 登录页
+```
+
+> 公网到本系统的完整链路:云安全组(80/443 已放行)→ 宿主机 nginx(TLS 终结)→ `127.0.0.1:8080` → oms-wms-tms nginx 容器 → app:8000。app 的直连对端始终是容器 nginx(172.28.0.10),**`TRUSTED_PROXY_IPS` 不需要改**;真实客户端 IP 经两层 `X-Forwarded-For` 正确传递(与 feiyong vhost 里那条"不要删 XFF"的注释同理)。
+>
+> 本机**不需要** §3.5.4(容器级 443)也不需要 §3.5.6 B1(0.0.0.0:8080 直出)——80/443 已被宿主机 nginx 占用且 certbot 就绪,B2 是最顺路径。
 
 ---
 
@@ -451,7 +769,58 @@ cat docker/nginx/default.conf
 |------|---------|---------|
 | DB_POOL_SIZE | 5 | 20 |
 | DB_MAX_OVERFLOW | 5 | 10 |
-| Celery concurrency | 2 | 4 |
-| App workers | 1 | 4 |
+| Celery concurrency | 2 | 2(4GB 共存档;8GB+ 用 4,见 §3.5.7) |
+| App workers | 1 | 2(同左) |
 | Redis maxmemory | 256MB | 1GB |
 | Rate limit | 1000/60s | 100/60s |
+
+---
+
+## 10. 发布与BUG修复工作流
+
+### 10.1 云端部署的到底是什么:源代码 checkout + 产物运行
+
+| 层 | 服务器上的状态 | 说明 |
+|------|------------|------|
+| 磁盘 checkout | 源代码(`git clone` 到 `/opt/oms-wms-tms`) | 角色是**构建输入**;约定只读——只通过 `git pull` / `./deploy.sh update` 更新,不在服务器上手改文件 |
+| 后端运行态 | Docker 镜像 | 多阶段 Dockerfile 把 `src/` + 依赖烧进镜像层;容器跑镜像里的代码,不是宿主机 venv 直跑源码 |
+| 前端运行态 | 构建产物 | vite build 出的 `dist`(打包、压缩、带内容 hash 的文件名),挂进 nginx 容器 |
+| 数据库 / 缓存 | 独立容器 + 独立卷 | 每栈各自一套,见 §3.5.6 |
+
+两个推论:
+
+- **服务器不是开发机**:没有 venv、pytest、前端开发工具链(node 只为 `deploy.sh` 构建前端而装);
+- **一切"写"操作发生在本地开发机**:服务器 checkout 永远是 origin/master 的镜像。在服务器上手改文件会与仓库分叉,下次 `update` 的 git pull 要么冲突要么覆盖。
+
+> 可选形态:改拉 CI 构建好推在 GHCR 的镜像(`ghcr.io/wuqili0902/oms-wms-tms`),服务器连源码和 node 都不需要,纯产物态部署。默认形态是服务器本地构建,少一个外部依赖。
+
+### 10.2 BUG 修复闭环(七步)
+
+| # | 动作 | 在哪 | 命令 / 工具 |
+|---|------|------|---------|
+| 1 | 定位 | 云端 | `./deploy.sh logs`;必要时上云查库确认现象 |
+| 2 | 复现 + 修复 + 补回归测试 | 本地开发机 | 编辑器 / opencode |
+| 3 | 本地验证 | 本地 | `ruff check src/ tests/` + `pytest tests/ -x -q`(全量约 6 分钟) |
+| 4 | 提交推送 | 本地 | `git push` → CI 四道闸复核(lint / test / frontend-build / 镜像) |
+| 5 | 发布 | 云端 | `./deploy.sh update`(git pull → 重建前端 → 重建镜像 → alembic 迁移 → 滚动重启 → 健康检查),中断窗口只有重启那几秒 |
+| 6 | 上线后验证 | 云端 + 浏览器 | `curl -s https://<域名>/api/v1/health`;手测原 BUG 场景 |
+| 7 | 数据类 BUG 不发布 | 云端 | 脏数据直接 SQL / 管理界面修,不动代码 |
+
+**为什么不在云端直接改代码**(三条硬理由):
+
+1. **没有安全网**:生产机上边跑边改,没有 pytest 兜底,确认不了没碰坏别的;给 2C4G 生产机装全套开发工具链本身就是负担;
+2. **漂移风险**:见 §10.1「服务器 checkout 永远是镜像」的约定;
+3. **资源争抢**:前端构建、跑测试都是吃 CPU/内存的大户,与其他栈同机时互相放大抖动。
+
+### 10.3 schema 变更与回滚保险
+
+- **表结构变更必须走迁移**:本地 `alembic revision --autogenerate` 写迁移;发布时 `./deploy.sh update` 经 entrypoint / `run_migrate` 自动执行。不要在云端手 ALTER TABLE——迁移链有 SAVEPOINT 容错助手,手改的内容不进链,下次迁移会撞车。
+- **镜像 sha 打标签**:`deploy.sh` 每次构建自动给镜像追加 `oms-wms-tms:sha-<7位commit>` 标签(与 `latest` 并存)。
+- **回滚**(秒级,不用等重建):
+
+```bash
+./deploy.sh rollback              # 列出本机可回滚的镜像标签
+./deploy.sh rollback <sha前缀>    # latest 指向该镜像并滚动重启 app/worker/beat
+```
+
+> 回滚只回**代码与镜像**,不回数据库:被回滚的版本若与新 schema 不兼容(加列通常兼容;改名/删列不兼容),schema 按迁移链单独处理。
