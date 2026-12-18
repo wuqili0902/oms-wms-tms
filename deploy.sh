@@ -21,7 +21,11 @@ COMPOSE_FILE="${SCRIPT_DIR}/deploy/docker-compose.prod.yml"
 ENV_FILE="${SCRIPT_DIR}/deploy/.env"
 ENV_EXAMPLE="${SCRIPT_DIR}/deploy/.env.production.example"
 BACKUP_DIR="${SCRIPT_DIR}/backups"
-HEALTH_URL="http://localhost:8000/api/v1/health"
+# 生产 compose 里只有 nginx 对外发布端口,app:8000 不映射到宿主机 —— 健康检查必须走 nginx。
+# 对外端口可在 deploy/.env 用 HTTP_PORT 修改(与同服务器其他应用共存时避免抢 80),默认 80。
+HTTP_PORT="$(sed -n 's/^HTTP_PORT=//p' "$ENV_FILE" 2>/dev/null | tail -1 | tr -d "\"'" | tr -d '[:space:]')"
+HTTP_PORT="${HTTP_PORT:-80}"
+HEALTH_URL="http://localhost:${HTTP_PORT}/api/v1/health"
 HEALTH_TIMEOUT=120
 
 # ---------- 颜色 ----------
@@ -143,7 +147,41 @@ build_image() {
     cd "$SCRIPT_DIR"
     docker build -f docker/Dockerfile -t oms-wms-tms:latest . 2>&1 | tail -5
 
-    ok "镜像构建完成: oms-wms-tms:latest"
+    # sha 标签 = 回滚保险:./deploy.sh rollback <sha前缀> 可秒级退回本次构建之前的镜像
+    local SHA
+    SHA=$(git -C "$SCRIPT_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo unknown)
+    docker tag "oms-wms-tms:latest" "oms-wms-tms:sha-${SHA}"
+    ok "镜像构建完成: oms-wms-tms:latest (= sha-${SHA},回滚用 ./deploy.sh rollback ${SHA})"
+}
+
+# ---------- 回滚到历史镜像 ----------
+do_rollback() {
+    local ARG="${1:-}"
+
+    if [[ -z "$ARG" ]]; then
+        step "本机可回滚的镜像标签"
+        docker images --format 'table {{.Tag}}\t{{.CreatedSince}}\t{{.Size}}' oms-wms-tms 2>/dev/null || true
+        echo ""
+        echo "用法: ./deploy.sh rollback <标签|sha前缀>   例: ./deploy.sh rollback 1a2b3c4"
+        return 0
+    fi
+
+    local TAG="$ARG"
+    if ! docker image inspect "oms-wms-tms:${TAG}" >/dev/null 2>&1; then
+        # 允许只传 sha 前缀
+        TAG=$(docker images --format '{{.Tag}}' oms-wms-tms 2>/dev/null | grep "^sha-${ARG}" | head -1 || true)
+        if [[ -z "$TAG" ]]; then
+            error "未找到镜像: oms-wms-tms:${ARG}(或 sha-${ARG})"
+            exit 1
+        fi
+    fi
+
+    step "回滚到 oms-wms-tms:${TAG}"
+    docker tag "oms-wms-tms:${TAG}" oms-wms-tms:latest
+    $COMPOSE -f "$COMPOSE_FILE" up -d app celery_worker celery_beat
+    health_check || true
+    ok "回滚完成: oms-wms-tms:latest 已指向 ${TAG}"
+    echo "  注意: 回滚只回代码与镜像,不回数据库;schema 与旧版本不兼容时按迁移链单独处理。"
 }
 
 # ---------- 数据库迁移 ----------
@@ -223,8 +261,13 @@ do_deploy() {
     echo -e "${GREEN}║   部署成功！                              ║${NC}"
     echo -e "${GREEN}╚══════════════════════════════════════════╝${NC}"
     echo ""
-    echo "  API:       http://localhost:8000"
-    echo "  前端:      http://localhost"
+    if [[ "$HTTP_PORT" != "80" ]]; then
+        BASE_URL="http://localhost:${HTTP_PORT}"
+    else
+        BASE_URL="http://localhost"
+    fi
+    echo "  API:       ${BASE_URL}/api/v1  (nginx 反代 → app:8000,宿主机不直接暴露 8000)"
+    echo "  前端:      ${BASE_URL}"
     echo "  健康检查:  $HEALTH_URL"
     echo ""
     echo "  管理命令:"
@@ -319,10 +362,15 @@ do_restore() {
     local PG_DATABASE="${PG_DATABASE:-oms_wms_tms}"
     local PG_PASSWORD="${PG_PASSWORD:-}"
 
+    # 备份是 pg_dump --format=custom 归档(外层又 gzip 了一次),必须用 pg_restore 读 ——
+    # psql 只认 SQL 文本,喂二进制 custom 格式会报一堆语法错误且恢复不完整。
+    # --clean --if-exists: 先删同名对象再重建,实现"覆盖恢复";--no-owner/--no-privileges
+    # 避免恢复时引用 dump 里不存在于本机的角色。
     gunzip -c "$BACKUP_FILE" | docker exec -i \
         -e PGPASSWORD="$PG_PASSWORD" \
         $($COMPOSE -f "$COMPOSE_FILE" ps -q postgres) \
-        psql -U "$PG_USER" -d "$PG_DATABASE" -q 2>&1 | tail -5
+        pg_restore -U "$PG_USER" -d "$PG_DATABASE" \
+        --clean --if-exists --no-owner --no-privileges 2>&1 | tail -10
 
     ok "恢复完成"
 }
@@ -366,8 +414,9 @@ case "${1:-deploy}" in
     destroy)  do_destroy ;;
     migrate)  check_prerequisites; setup_env; run_migrate ;;
     update)   do_update ;;
+    rollback) do_rollback "${2:-}" ;;
     *)
-        echo "用法: $0 {deploy|stop|restart|logs|status|backup|restore|destroy|migrate|update}"
+        echo "用法: $0 {deploy|stop|restart|logs|status|backup|restore|destroy|migrate|update|rollback}"
         echo ""
         echo "  deploy              首次部署（构建 + 启动）"
         echo "  update              拉取最新代码并重新部署"
@@ -379,6 +428,7 @@ case "${1:-deploy}" in
         echo "  restore <file>      从备份恢复数据库"
         echo "  migrate             仅执行数据库迁移"
         echo "  destroy             停止并删除所有数据（危险！）"
+        echo "  rollback <tag|sha>  回滚到历史镜像（构建时自动打 sha 标签）"
         exit 1
         ;;
 esac
