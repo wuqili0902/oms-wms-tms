@@ -492,6 +492,8 @@ curl -s https://wms.xyweimeng.site/api/v1/health     # 期望 {"status":"ok",...
 # 浏览器打开 https://wms.xyweimeng.site → 登录页
 ```
 
+> **vhost 管道编码坑**:用脚本/管道写上面这个 vhost 时,中文注释经非 UTF-8 管道(如 PowerShell → ssh)传输可能丢失换行,`server_name` 被吞进注释行——`nginx -t` 照样通过,但 vhost 不生效,请求落到默认 server 得到 404。用 `sudo nginx -T | grep -A4 wms` 检查 `server_name` 是否真的在配置里;vhost 内容改用英文注释最稳(本次部署最终写法)。
+
 > 公网到本系统的完整链路:云安全组(80/443 已放行)→ 宿主机 nginx(TLS 终结)→ `127.0.0.1:8080` → oms-wms-tms nginx 容器 → app:8000。app 的直连对端始终是容器 nginx(172.28.0.10),**`TRUSTED_PROXY_IPS` 不需要改**;真实客户端 IP 经两层 `X-Forwarded-For` 正确传递(与 feiyong vhost 里那条"不要删 XFF"的注释同理)。
 >
 > 本机**不需要** §3.5.4(容器级 443)也不需要 §3.5.6 B1(0.0.0.0:8080 直出)——80/443 已被宿主机 nginx 占用且 certbot 就绪,B2 是最顺路径。
