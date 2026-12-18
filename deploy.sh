@@ -145,7 +145,20 @@ build_image() {
     step "构建 Docker 镜像"
 
     cd "$SCRIPT_DIR"
-    docker build -f docker/Dockerfile -t oms-wms-tms:latest . 2>&1 | tail -5
+
+    # .env 里设了 PIP_INDEX_URL 就作为 PyPI 构建源透传(国内云主机指镜像,
+    # 否则国际出口可能极慢导致 pip 下载长时间挂起)。见部署手册 §3.5.8。
+    local BUILD_ARGS=()
+    if [[ -f "$ENV_FILE" ]]; then
+        local PIP_URL
+        PIP_URL=$(grep -E '^PIP_INDEX_URL=.+' "$ENV_FILE" | tail -1 | cut -d= -f2- | tr -d "\"'" || true)
+        if [[ -n "$PIP_URL" ]]; then
+            BUILD_ARGS+=(--build-arg "PIP_INDEX_URL=${PIP_URL}")
+            info "PyPI 源: ${PIP_URL}"
+        fi
+    fi
+
+    docker build -f docker/Dockerfile "${BUILD_ARGS[@]}" -t oms-wms-tms:latest . 2>&1 | tail -5
 
     # sha 标签 = 回滚保险:./deploy.sh rollback <sha前缀> 可秒级退回本次构建之前的镜像
     local SHA

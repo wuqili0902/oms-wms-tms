@@ -12,6 +12,13 @@ COPY pyproject.toml .
 COPY src/ ./src/
 COPY alembic/ ./alembic/
 COPY alembic.ini .
+
+# PyPI 索引源可构建期覆盖:国内云主机的国际出口常常极慢(实测某腾讯云机器
+# pypi.org 仅 ~19 KB/s,pip 下载 numpy 挂 30 分钟无进展)。在 deploy/.env 设
+# PIP_INDEX_URL 指向国内镜像,deploy.sh 会自动透传。pip 原生识别 PIP_INDEX_URL
+# 环境变量;ARG 的值在同一 stage 的 RUN 中即为环境变量。
+ARG PIP_INDEX_URL=https://pypi.org/simple
+
 RUN pip install --no-cache-dir --upgrade pip setuptools wheel && \
     pip install --no-cache-dir .
 

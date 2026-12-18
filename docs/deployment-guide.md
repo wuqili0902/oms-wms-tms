@@ -445,7 +445,10 @@ CORS_ORIGINS=["https://wms.xyweimeng.site"]
 ADMIN_INIT_PASSWORD=<admin 初始密码>
 HTTP_BIND_IP=127.0.0.1
 HTTP_PORT=8080
+PIP_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple
 ```
+
+> **2026-12-18 部署实测坑**:该机到 pypi.org 的国际出口仅 **~19 KB/s**,`pip install` 下载 numpy wheel 时挂起 30 分钟零进展(判据:网络吞吐 ~20 KB/s、buildkit 存储零增长、pip 进程状态 S 且无流量——是连接被拖死而非慢)。换腾讯镜像 `mirrors.cloud.tencent.com/pypi/simple` 后实测 **~4 MB/s**(快 200 倍),整段 pip 安装从"无限挂起"降到几分钟。`PIP_INDEX_URL` 由 `deploy.sh` 在 `docker build` 时自动透传(Dockerfile 的 `ARG PIP_INDEX_URL`,默认官方源);其他云厂商换对应镜像即可。
 
 ```bash
 # 4.一键部署(自动构建前端/镜像、跑迁移、健康检查)
