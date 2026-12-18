@@ -448,7 +448,9 @@ HTTP_PORT=8080
 PIP_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple
 ```
 
-> **2026-12-18 部署实测坑**:该机到 pypi.org 的国际出口仅 **~19 KB/s**,`pip install` 下载 numpy wheel 时挂起 30 分钟零进展(判据:网络吞吐 ~20 KB/s、buildkit 存储零增长、pip 进程状态 S 且无流量——是连接被拖死而非慢)。换腾讯镜像 `mirrors.cloud.tencent.com/pypi/simple` 后实测 **~4 MB/s**(快 200 倍),整段 pip 安装从"无限挂起"降到几分钟。`PIP_INDEX_URL` 由 `deploy.sh` 在 `docker build` 时自动透传(Dockerfile 的 `ARG PIP_INDEX_URL`,默认官方源);其他云厂商换对应镜像即可。
+> **2026-12-18 部署实测坑(一)——PyPI 国际出口**:该机到 pypi.org 仅 **~19 KB/s**,`pip install` 下载 numpy wheel 时挂起 30 分钟零进展(判据:网络吞吐 ~20 KB/s、buildkit 存储零增长、pip 进程状态 S 且无流量——是连接被拖死而非慢)。换腾讯镜像 `mirrors.cloud.tencent.com/pypi/simple` 后实测 **~4 MB/s**(快 200 倍),整段 pip 安装从"无限挂起"降到几分钟。`PIP_INDEX_URL` 由 `deploy.sh` 在 `docker build` 时自动透传(Dockerfile 的 `ARG PIP_INDEX_URL`,默认官方源);其他云厂商换对应镜像即可。
+
+> **2026-12-18 部署实测坑(二)——依赖漂移**:pyproject 全用 `>=` 开区间,无 lockfile。首次生产镜像构建装上了当天的最新版(fastapi 0.163.2 / celery+kombu 5.7.0),而本地 .venv 与 CI 历史运行的是旧版,于是出现"2571 测试全绿、生产一跑就崩":① fastapi 0.163 的 `_IncludedRouter` 没有 `.path`,instrumentator 7.x 每个请求 500,且其原生 telemetry 包装器吞掉 lifespan(ws_fanout/rate_limiter 不启动);② kombu 5.7 要求 redis-py≥6.1 与 `redis<6` 钉死冲突,worker 崩溃循环。**修复:fastapi<0.116 / uvicorn<0.55 / celery<5.7 钉回已验证基线**(pyproject 内有注释)。教训:生产镜像构建前,用与 .venv 相同的解析结果跑一次冒烟;或将来引入 lockfile(uv pip compile / poetry lock)彻底消除漂移。
 
 ```bash
 # 4.一键部署(自动构建前端/镜像、跑迁移、健康检查)
