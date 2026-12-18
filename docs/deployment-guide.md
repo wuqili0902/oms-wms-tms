@@ -461,7 +461,10 @@ PIP_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple
 # 5.宿主机 nginx 加 wms 子域名 vhost(沿用 feiyong 的写法;注意它注释里的教训——不写 [::]:80)
 sudo tee /etc/nginx/sites-available/wms >/dev/null <<'EOF'
 server {
-    # 只写 listen 80:部分云镜像关掉了 IPv6,写 listen [::]:80 会让 nginx 起不来
+    # 显式 listen 80。不要写 listen [::]:80:部分云镜像关掉了 IPv6,写了 nginx 起不来;
+    # certbot 的 nginx 解析器对显式 listen 的 server 块处理也更稳(隐式默认 80 时
+    # 2026-12-18 实测签发前需补显式声明)。
+    listen 80;
     server_name wms.xyweimeng.site;
     client_max_body_size 10m;   # 与应用容器内 nginx 的上限一致
 
