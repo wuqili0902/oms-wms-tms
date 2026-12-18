@@ -64,13 +64,15 @@ check_prerequisites() {
         exit 1
     fi
 
-    # 检查 node（前端构建需要）
+    # 检查 node（前端构建需要）。
+    # 环境里显式给的 SKIP_FRONTEND 优先于自动探测：SKIP_FRONTEND=true ./deploy.sh
+    # 用于前端已构建好或由其他方式构建的场景，避免重复 vite 构建。
     if ! command -v node &>/dev/null; then
-        warn "未找到 Node.js，将跳过前端构建（nginx 服务需要 frontend/dist）"
-        SKIP_FRONTEND=true
+        warn "未找到 Node.js"
+        SKIP_FRONTEND="${SKIP_FRONTEND:-true}"
     else
         ok "Node.js $(node --version)"
-        SKIP_FRONTEND=false
+        SKIP_FRONTEND="${SKIP_FRONTEND:-false}"
     fi
 }
 
