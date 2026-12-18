@@ -12,6 +12,7 @@ from typing import Any
 
 from fastapi import Request
 from jose import JWTError
+from starlette.datastructures import Headers
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -32,9 +33,19 @@ class TraceContext:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        request = Request(scope, receive)
-        traceparent = request.headers.get("traceparent", "")
-        span_id = request.headers.get("x-span-id") or ""
+        if scope["type"] not in ("http", "websocket"):
+            # Lifespan scopes (app startup/shutdown) must pass through untouched.
+            # The app runs ALL scopes through the middleware stack, and starlette's
+            # Request asserts scope["type"] == "http" — constructing one for a
+            # lifespan scope raises AssertionError, which uvicorn (lifespan="auto")
+            # swallows as "ASGI 'lifespan' protocol appears unsupported", silently
+            # skipping ws_fanout.start() / rate_limiter.connect().  Headers(scope)
+            # is used instead of Request so websocket scopes keep working too.
+            await self.app(scope, receive, send)
+            return
+        headers = Headers(scope=scope)
+        traceparent = headers.get("traceparent", "")
+        span_id = headers.get("x-span-id") or ""
 
         trace_parts = traceparent.split("-")
         trace_id = trace_parts[1] if len(trace_parts) >= 2 else traceparent[-32:]
@@ -64,9 +75,11 @@ class RequestIDMiddleware(BaseHTTPMiddleware):
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        request = Request(scope, receive)
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)  # lifespan: see TraceContext note
+            return
         # Generate or extract request ID
-        request_id = request.headers.get("x-request-id") or str(uuid.uuid4())
+        request_id = Headers(scope=scope).get("x-request-id") or str(uuid.uuid4())
 
         # Add to response headers for client visibility
         async def wrapped_send(message: dict) -> None:
@@ -93,8 +106,10 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)  # lifespan: see TraceContext note
+            return
         start_time = datetime.now()
-        request = Request(scope, receive)
         request_id = scope.get("request_id", "unknown")
 
         async def wrapped_send(message: dict) -> None:
@@ -103,7 +118,7 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
                 duration_ms = (datetime.now() - start_time).total_seconds() * 1000
                 logger.info(
                     "%s %s -> %d (%.2fms) [%s]",
-                    request.method, scope.get("path", "/"), status_code, duration_ms, request_id,
+                    scope.get("method", "WS"), scope.get("path", "/"), status_code, duration_ms, request_id,
                 )
             await send(message)
 
@@ -201,6 +216,12 @@ class AuditLogMiddleware(BaseHTTPMiddleware):
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            # Audit covers HTTP mutations only.  Lifespan and websocket scopes pass
+            # through: Request asserts scope["type"] == "http", and a websocket
+            # scope has no request method/body to inspect anyway.
+            await self.app(scope, receive, send)
+            return
         request = Request(scope, receive)
         request_id = scope.get("request_id", "unknown")
         client_ip = request.client.host if request.client else "unknown"

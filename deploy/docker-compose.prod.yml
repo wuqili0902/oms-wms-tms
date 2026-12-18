@@ -130,6 +130,12 @@ services:
     networks:
       - oms-net
     command: celery -A src.celeryconf worker --loglevel=info --concurrency=${CELERY_CONCURRENCY:-2} --max-tasks-per-child=1000
+    # 镜像 HEALTHCHECK 探 localhost:8000/api/v1/health(uvicorn)。worker/beat 容器
+    # 没有 HTTP 监听,继承它 = 永远 unhealthy(docker ps 全是噪音,易误判为故障)。
+    # 进程存活性已由 restart: unless-stopped 保证(容器退出即重启),此处用空操作
+    # 覆盖掉继承的探针。
+    healthcheck:
+      test: ["CMD", "true"]
     environment:
       DATABASE_URL: postgresql+asyncpg://${PG_USER:-postgres}:${PG_PASSWORD}@postgres:5432/oms_wms_tms
       DATABASE_SYNC_URL: postgresql+psycopg2://${PG_USER:-postgres}:${PG_PASSWORD}@postgres:5432/oms_wms_tms
@@ -170,6 +176,10 @@ services:
     networks:
       - oms-net
     command: celery -A src.celeryconf beat --loglevel=info
+    # 见 celery_worker:镜像 HEALTHCHECK 探 uvicorn:8000,beat 没有 HTTP 服务,
+    # 继承的探针会永远报 unhealthy。
+    healthcheck:
+      test: ["CMD", "true"]
     environment:
       DATABASE_URL: postgresql+asyncpg://${PG_USER:-postgres}:${PG_PASSWORD}@postgres:5432/oms_wms_tms
       DATABASE_SYNC_URL: postgresql+psycopg2://${PG_USER:-postgres}:${PG_PASSWORD}@postgres:5432/oms_wms_tms

@@ -195,7 +195,21 @@ app.add_middleware(CsrfMiddleware)
 
 # TrustedHost — restrict allowed hosts in production (skip in testing)
 if not settings.debug and not settings.testing:
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.cors_origins_list)
+    # cors_origins_list holds ORIGINS ("https://example.com"); TrustedHostMiddleware
+    # compares against the bare Host header value (no scheme, no port).  Handing it
+    # origins verbatim rejected EVERY request — the site's own domain included — with
+    # 400 "Invalid host header".  Derive bare hosts, and always allow:
+    #   localhost / 127.0.0.1 — container HEALTHCHECK and host loopback probes;
+    #   app                   — outbox dispatch POSTs to http://app:8000 directly.
+    _allowed_hosts: list[str] = []
+    for _origin in settings.cors_origins_list:
+        _host = _origin.split("://")[-1].split("/")[0].split(":")[0]
+        if _host and _host not in _allowed_hosts:
+            _allowed_hosts.append(_host)
+    for _extra in ("localhost", "127.0.0.1", "app"):
+        if _extra not in _allowed_hosts:
+            _allowed_hosts.append(_extra)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=_allowed_hosts)
 
 # TraceContext — must be first so downstream middlewares see trace_id
 app.add_middleware(TraceContext)

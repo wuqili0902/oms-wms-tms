@@ -269,6 +269,21 @@ do_deploy() {
     sleep 5
     $COMPOSE -f "$COMPOSE_FILE" up -d nginx 2>/dev/null
 
+    # default.conf 是 bind mount：改文件内容不会让 compose 重建 nginx 容器，
+    # 运行中的 nginx 仍用旧配置。原地 reload（零停机），先 nginx -t 校验，
+    # 配置坏了就保留旧配置继续服务。
+    step "重载 nginx 配置"
+    if $COMPOSE -f "$COMPOSE_FILE" exec -T nginx nginx -t >/dev/null 2>&1; then
+        if $COMPOSE -f "$COMPOSE_FILE" exec -T nginx nginx -s reload 2>/dev/null; then
+            ok "nginx 配置已重载"
+        else
+            warn "nginx reload 失败，手动检查: $COMPOSE -f $COMPOSE_FILE exec -T nginx nginx -t"
+        fi
+    else
+        warn "nginx 配置校验失败，保留旧配置:"
+        $COMPOSE -f "$COMPOSE_FILE" exec -T nginx nginx -t 2>&1 | tail -3 || true
+    fi
+
     health_check
 
     echo ""
