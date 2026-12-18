@@ -1,9 +1,10 @@
 # OMS-WMS-TMS 一体化物流平台 — 操作手册（API 参考）
 
 > **版本**: 0.1.0
-> **更新日期**: 2026-09-14
+> **更新日期**: 2026-12-18
 > **适用环境**: 开发 / 测试 / 生产
-> **配套文档**：岗位作业流程见 [`docs/operations-sop.md`](./operations-sop.md)（按订单员/仓管员/调度员/管理员角色组织）
+> **生产地址**: https://wms.xyweimeng.site （2026-12-18 首次部署上线，HTTPS + WebSocket 全链路验证通过）
+> **配套文档**：岗位作业流程见 [`docs/operations-sop.md`](./operations-sop.md)（按订单员/仓管员/调度员/管理员角色组织）；部署细节与踩坑记录见 [`docs/deployment-guide.md`](./deployment-guide.md)
 
 > 本手册聚焦 **API 接口细节**（请求/响应格式、参数）。若你关心"每天要做什么业务、按什么顺序操作",请阅读 `operations-sop.md`。
 
@@ -85,39 +86,71 @@ cp .env.example .env
 # 3. 启动依赖服务
 docker compose up -d postgres redis
 
-# 4. 安装 Python 依赖
-pip install -r requirements.txt
+# 4. 安装 Python 依赖（需 Python 3.12+；依赖声明在 pyproject.toml，项目没有 requirements.txt）
+pip install -e ".[dev]"
 
 # 5. 执行数据库迁移
+#    注意:alembic/env.py 在 import 期就读取 settings,要求 DATABASE_URL 存在于环境
+#    (.env 会被 src.config 自动加载;CI/脚本场景必须显式导出,不能只给 SYNC_URL)
 alembic upgrade head
 
 # 6. 启动开发服务器
 uvicorn src.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
-### 2.2 Docker Compose 部署
+### 2.2 Docker Compose 部署（开发栈）
 
 ```bash
 # 完整启动（含 Nginx）
 docker compose up -d
 
-# 服务列表
+# 服务列表（根目录 docker-compose.yml，开发用）
 # - postgres:5432  (PostgreSQL)
 # - redis:6379     (Redis)
 # - app:8000       (FastAPI)
 # - nginx:80       (反向代理)
 ```
 
-### 2.3 生产部署
+> 开发栈**没有** celery_worker / celery_beat——异步任务与定时任务在本地开发时不会执行。
+> 需要完整六服务（含 worker/beat）时用生产栈 `deploy/docker-compose.prod.yml`（见 2.3）。
+
+### 2.3 生产部署（deploy.sh 一键部署）
+
+生产环境信息（2026-12-18 上线）：
+
+| 项 | 值 |
+|----|-----|
+| 访问地址 | https://wms.xyweimeng.site （HTTP 自动 301 到 HTTPS） |
+| 服务器 | 139.155.19.160（4GB/2vCPU，与费用报销系统 feiyong 共存） |
+| 代码/部署目录 | `/opt/oms-wms-tms`（git clone 本仓库） |
+| 运行形态 | 独立 Docker Compose 栈 `oms-wms-tms`（项目名隔离，网络 172.28.0.0/24，与 feiyong 互不影响） |
+| 服务清单 | postgres / redis / app（uvicorn×2 worker）/ celery_worker / celery_beat / nginx，共六服务 |
+| 公网链路 | 云安全组 80/443 → 宿主机 nginx（TLS 终结，certbot 证书自动续期）→ 127.0.0.1:8080 → 容器 nginx → app:8000 |
+| 真实配置 | 服务器上的 `deploy/.env`（不入库；模板见 `deploy/.env.production.example`） |
+| 健康检查 | https://wms.xyweimeng.site/api/v1/health |
+
+日常运维（SSH 到服务器后）：
 
 ```bash
-# 使用生产配置
-cd deploy
-cp .env.production.example .env.production
-# 编辑 .env.production 填入生产密钥
+cd /opt/oms-wms-tms
 
-docker compose -f docker-compose.prod.yml up -d
+./deploy.sh update            # 一键：git pull → 构建镜像 → 迁移 → 起服务 → 健康闸门 → nginx reload
+./deploy.sh status            # 服务状态
+./deploy.sh logs              # 查看日志
+./deploy.sh backup            # 备份数据库（pg_dump + gzip）
+./deploy.sh rollback <sha>    # 回滚到指定镜像（例：./deploy.sh rollback 1a2b3c4）
+./deploy.sh stop / restart    # 停止 / 重启
 ```
+
+部署注意事项：
+
+- **部署前回归守卫**：改动涉及中间件/网络/启动路径时，先跑 `python tests/smoke_production_path.py`（覆盖 lifespan、TrustedHost 白名单、WebSocket——单元测试套件对这三条路径全盲，事故记录见部署指南 §3.5.8）。
+- **跳过前端构建**：`SKIP_FRONTEND=true ./deploy.sh update`（前端 dist 未变时省时）。
+- **回滚语义**：`rollback` 只回代码与镜像，**不回数据库**；schema 与旧版本不兼容时按迁移链单独处理。
+- **备份建议**：配一条 cron 定期跑 `./deploy.sh backup`。
+- **依赖版本**：pyproject.toml 钉住已验证基线（`fastapi<0.116 / uvicorn<0.55 / celery<5.7 / kombu<5.7`），升 starlette 1.x 整栈并跑全量测试前不要放开。
+
+首次搭建步骤、与同服务器其他应用共存、证书签发，以及全部踩坑记录见 [`docs/deployment-guide.md`](./deployment-guide.md) §3.5。
 
 ### 2.4 Kubernetes 部署
 
@@ -136,18 +169,31 @@ helm status tms -n tms
 
 ### 2.5 环境变量说明
 
+应用级变量由 `src/config.py`（pydantic-settings）读取；部署级变量（端口/资源/构建）由 `deploy/docker-compose.prod.yml` 消费。完整模板与逐项注释见 `deploy/.env.production.example`。
+
 | 变量 | 必填 | 默认值 | 说明 |
 |------|------|--------|------|
-| `SECRET_KEY` | 是 | - | JWT 签名密钥（最少 32 字符） |
-| `DATABASE_URL` | 生产必填 | sqlite+aiosqlite:///./dev.db | 数据库连接串 |
-| `REDIS_URL` | 否 | redis://localhost:6379/0 | Redis 地址 |
+| `SECRET_KEY` | 是 | - | JWT 签名密钥（最少 32 字符；`python -c "import secrets; print(secrets.token_hex(32))"` 生成） |
+| `DATABASE_URL` | 生产必填 | 空 | 异步连接串（`postgresql+asyncpg://...`）。alembic 迁移也依赖它 |
+| `DATABASE_SYNC_URL` | 否 | 空 | 同步连接串（`postgresql+psycopg2://...`，迁移/脚本用） |
+| `REDIS_URL` | 否 | redis://localhost:6379/0 | Redis 地址（限流/缓存/WS 跨进程 fan-out） |
 | `DEBUG` | 否 | false | 开启 Swagger/ReDoc |
-| `CORS_ORIGINS` | 否 | ["*"] | 允许的前端域名 |
+| `CORS_ORIGINS` | 否 | ["*"] | 允许的前端 origin 列表。**同时决定 TrustedHost 白名单**（自动剥离 scheme/port 推导裸 host）——新增访问域名时必须同步加这里，否则全站 400 "Invalid host header" |
 | `RATE_LIMIT_REQUESTS` | 否 | 100 | 限流窗口内最大请求数 |
 | `RATE_LIMIT_WINDOW` | 否 | 60 | 限流窗口（秒） |
-| `LOG_LEVEL` | 否 | info | 日志级别 |
+| `LOG_LEVEL` / `LOG_FORMAT` | 否 | info / json | 日志级别与格式（生产为 JSON） |
 | `SENTRY_DSN` | 否 | - | Sentry 错误追踪 |
 | `TESTING` | 否 | false | 测试模式（跳过限流） |
+| `ENVIRONMENT` | 否 | development | 环境标识（生产设 `production`；CORS 通配符会触发告警） |
+| `TRUSTED_PROXY_IPS` | 否 | 空 | 信任 X-Forwarded-* 头的反代 IP（生产为容器 nginx 固定 IP `172.28.0.10`，客户端真实 IP 限流的前提） |
+| `OUTBOX_DISPATCH_URL` | 否 | http://localhost:8000/api/v1/events/ingest | worker 派发 outbox 事件的地址（生产 `http://app:8000/...`，故 `app` 恒在 TrustedHost 白名单） |
+| `ADMIN_INIT_PASSWORD` | 否 | 空 | 首个管理员初始密码；空则启动时随机生成并**只在应用日志打印一次** |
+| `PG_USER` / `PG_PASSWORD` | compose 必填 | - | 生产栈 postgres 容器凭据（`deploy/.env`） |
+| `HTTP_PORT` / `HTTP_BIND_IP` | 否 | 80 / 0.0.0.0 | 容器 nginx 发布到宿主机的端口/绑定地址（与别的应用共存时改 8080 / 127.0.0.1，见 2.3） |
+| `UVICORN_WORKERS` | 否 | 2（compose） | uvicorn worker 进程数（4GB 机器 2，大内存机器调大） |
+| `CELERY_CONCURRENCY` | 否 | 2（compose） | celery worker 并发数（prefork，每子进程一份完整应用内存） |
+| `REDIS_MAXMEMORY` | 否 | 256mb（compose） | redis 内存上限 |
+| `PIP_INDEX_URL` | 否 | 官方源 | **镜像构建期** pip 源（国内云主机到 pypi.org 实测 ~19KB/s，设腾讯/阿里镜像，deploy.sh 自动透传） |
 
 ---
 
@@ -1242,6 +1288,13 @@ GET /api/v1/ready
 → 200 OK
 ```
 
+> **生产环境**：公网经 nginx 可达的是 `/api/v1/health` 与 `/api/v1/ready`
+> （https://wms.xyweimeng.site）；根路径 `/health` 与 `/metrics` 只挂在应用上，
+> 容器 nginx 不反代它们——从服务器本机用
+> `curl http://localhost:8080/api/v1/health` 或 `docker exec <app容器> ...` 探测。
+> 容器 HEALTHCHECK 探 `localhost:8000/api/v1/health`，`docker ps` 里 app 应显示 `(healthy)`；
+> worker/beat 的探针是空操作（它们不监听 HTTP），存活靠 `restart: unless-stopped`。
+
 ### 15.2 监控端点
 
 ```http
@@ -1286,6 +1339,12 @@ alembic downgrade -1
 # 生成迁移脚本
 alembic revision --autogenerate -m "description"
 ```
+
+> **生产环境**：`./deploy.sh update` 会在起服务前自动执行 `alembic upgrade head`
+> （migration 一次性任务），无需手动登录服务器跑。本地跑 alembic 时 `DATABASE_URL`
+> 必须存在于环境变量（`alembic/env.py` import 期即读取，见 2.1）。
+> 已知遗留：`downgrade base` 后 PG 会残留 enum 类型，`downgrade → upgrade` 来回可能
+> 停在 `CREATE TYPE`（不在 CI/部署路径上，两者都是空库直接 upgrade）。
 
 ---
 
@@ -1376,6 +1435,40 @@ redis-cli info server
 1. 检查 `CORS_ORIGINS` 环境变量
 2. 确保前端域名在允许列表中
 3. 开发环境可设为 `["*"]`
+
+### Q8: 所有请求返回 400 "Invalid host header"
+
+**原因**: `TrustedHostMiddleware` 白名单由 `CORS_ORIGINS` 推导（剥 scheme/port）。新域名没加进 `CORS_ORIGINS`，或 origin 格式不对导致推导不出裸 host。
+
+**解决**: 把 `https://域名` 加进服务器 `deploy/.env` 的 `CORS_ORIGINS` 后 `./deploy.sh update`。`localhost` / `127.0.0.1` / `app` 恒在 whitelist（健康检查与 outbox 直连），不受影响。
+
+### Q9: 重新部署后反代全部 502
+
+**原因（已修复的坑）**: 旧版容器 nginx 用 `upstream app`，只在启动时解析一次容器 IP；app 重建换 IP 后 nginx 仍连旧 IP。现 `docker/nginx/default.conf` 改为 `resolver 127.0.0.11` + 变量 `proxy_pass`（每请求重解析，10s 缓存），且 deploy.sh 部署后自动 `nginx -t && nginx -s reload`（bind-mount 配置变更不触发容器重建）。
+
+**排查**: `curl -H "Host: 域名" http://localhost:8080/api/v1/health` 区分是宿主机 nginx 还是容器 nginx 的问题；`./deploy.sh logs` 看 nginx 日志。
+
+### Q10: 日志报 "ASGI 'lifespan' protocol appears unsupported"，Redis 里没有 ws: 频道
+
+**原因（已修复的坑）**: 自定义 ASGI 中间件对 lifespan/WS scope 构造 `Request` 触发断言，uvicorn `lifespan="auto"` 把异常吞成这条提示——ws_fanout / rate_limiter 静默不启动，WebSocket 跨进程推送失效。
+
+**验证修复生效**:
+```bash
+docker exec <redis容器> redis-cli PUBSUB CHANNELS   # 应列出 ws:notify 与 ws:pda
+python tests/smoke_production_path.py               # 本地回归守卫，应 exit 0
+```
+
+### Q11: celery worker 崩溃循环 "VersionMismatch"
+
+**原因**: kombu 5.7+ 要求 redis-py>=6.1，与 `redis<6` 冲突。已钉 `celery>=5.4,<5.7` + `kombu>=5.6,<5.7`（celery 对 kombu 约束宽松，必须显式钉 kombu）。**不要放开这两个 pin**，除非整栈升 redis 6 并跑全量测试。
+
+### Q12: 构建镜像时 pip 下载极慢/长时间挂起
+
+**原因**: 国内云主机到 pypi.org 国际出口慢（该服务器实测 ~19KB/s）。
+
+**解决**: 服务器 `deploy/.env` 设 `PIP_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple`（腾讯）或阿里镜像；deploy.sh 在 docker build 时自动透传。
+
+> Q8–Q12 的完整事故记录、根因分析与复现命令见 [`docs/deployment-guide.md`](./deployment-guide.md) §3.5.8。
 
 ---
 
